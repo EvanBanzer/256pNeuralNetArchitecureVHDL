@@ -1,0 +1,22 @@
+-- Should be the same entity as the behavioral/Gold model
+-- Splits up into a state machine and datapath, where each clk does, at most, 1 multiply, add, or ReLU per neuron
+-- N_OUT neurons should work in parallel 
+
+-- IDLE: Waiting start while the mode picks load or inference
+-- LOAD_W: Storing weights/bias from din
+-- READ_IMG: Storing N_IN pixels from din 
+-- BIAS: Uses acc(j) <= 256 * bias(j)
+-- MULt: prod(j) <= pixel(i) * weight(j, i)
+-- ADD: acc(j) <= acc(j) + prod(j) as we go to the next pixel
+-- ACTIVATE: ReLU + saturate / result(j) <= acc/32
+-- SEND_OUT: There should only be 1 result per clock on dout
+
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+
+architecture dataflow of ann_layer is
+  type state_type is (IDLE, LOAD_W, READ_IMG, BIAS, MULT, ADD, ACTIVATE, SEND_OUT);
+  type weight_array is array (0 to N_OUT-1, 0 to N_IN) of integer -- So basically column N_IN = bias
+  type pixel_array is array (0 to N_IN-1) of integer;
+  type neuron_array is array (0 to N_OUT-1) of integer;
