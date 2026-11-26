@@ -17,7 +17,7 @@ use ieee.numeric_std.all;
 
 architecture dataflow of ann_layer is
   type state_type is (IDLE, LOAD_W, READ_IMG, BIAS, MULT, ADD, ACTIVATE, SEND_OUT);
-  type weight_array is array (0 to N_OUT-1, 0 to N_IN) of integer -- So basically column N_IN = bias
+  type weight_array is array (0 to N_OUT-1, 0 to N_IN) of integer; -- So basically column N_IN = bias
   type pixel_array is array (0 to N_IN-1) of integer;
   type neuron_array is array (0 to N_OUT-1) of integer;
 
@@ -29,6 +29,8 @@ signal ld_w, ld_px : std_logic;
 signal ld_bias, do_mul, do_add : std_logic;
 signal act, send : std_logic;
 
+signal last_w, last_px, last_out : std_logic;
+
 -- Datapath registers
 signal weights : weight_array;
 signal pixels : pixel_array;
@@ -38,3 +40,8 @@ signal result : neuron_array;
 signal cnt : integer := 0; -- word/pixel/output counter
 
 begin
+
+process(State, start, mode, in_valid, last_w, last_px, last_out)
+begin 
+  clr_cnt <= '0'; inc_cnt <= '0'; ld_w <='0'; ld_px <='0';
+  ld_bias <= '0'; do_mul <= '0'; do_add<='0'; act<= '0'; send <='0';
