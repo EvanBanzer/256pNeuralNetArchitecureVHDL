@@ -20,3 +20,21 @@ architecture dataflow of ann_layer is
   type weight_array is array (0 to N_OUT-1, 0 to N_IN) of integer -- So basically column N_IN = bias
   type pixel_array is array (0 to N_IN-1) of integer;
   type neuron_array is array (0 to N_OUT-1) of integer;
+
+  signal State, Nextstate : state_type;
+
+-- control signals from controller to datapath
+signal clr_cnt, inc_cnt : std_logic;
+signal ld_w, ld_px : std_logic;
+signal ld_bias, do_mul, do_add : std_logic;
+signal act, send : std_logic;
+
+-- Datapath registers
+signal weights : weight_array;
+signal pixels : pixel_array;
+signal prod : neuron_array;
+signal acc : neuron_array;
+signal result : neuron_array;
+signal cnt : integer := 0; -- word/pixel/output counter
+
+begin
