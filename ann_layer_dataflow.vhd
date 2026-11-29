@@ -1,47 +1,153 @@
--- Should be the same entity as the behavioral/Gold model
--- Splits up into a state machine and datapath, where each clk does, at most, 1 multiply, add, or ReLU per neuron
--- N_OUT neurons should work in parallel 
-
--- IDLE: Waiting start while the mode picks load or inference
--- LOAD_W: Storing weights/bias from din
--- READ_IMG: Storing N_IN pixels from din 
--- BIAS: Uses acc(j) <= 256 * bias(j)
--- MULt: prod(j) <= pixel(i) * weight(j, i)
--- ADD: acc(j) <= acc(j) + prod(j) as we go to the next pixel
--- ACTIVATE: ReLU + saturate / result(j) <= acc/32
--- SEND_OUT: There should only be 1 result per clock on dout
-
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
 
 architecture dataflow of ann_layer is
-  type state_type is (IDLE, LOAD_W, READ_IMG, BIAS, MULT, ADD, ACTIVATE, SEND_OUT);
-  type weight_array is array (0 to N_OUT-1, 0 to N_IN) of integer; -- So basically column N_IN = bias
-  type pixel_array is array (0 to N_IN-1) of integer;
-  type neuron_array is array (0 to N_OUT-1) of integer;
-
-  signal State, Nextstate : state_type;
-
--- control signals from controller to datapath
-signal clr_cnt, inc_cnt : std_logic;
-signal ld_w, ld_px : std_logic;
-signal ld_bias, do_mul, do_add : std_logic;
-signal act, send : std_logic;
-
-signal last_w, last_px, last_out : std_logic;
-
--- Datapath registers
-signal weights : weight_array;
-signal pixels : pixel_array;
-signal prod : neuron_array;
-signal acc : neuron_array;
-signal result : neuron_array;
-signal cnt : integer := 0; -- word/pixel/output counter
-
+  type state_type is (IDLE, LOAD_W, READ_IMG, COMPUTE, ACTIVATE, SEND_OUT);
+  type weight_array is array (0 to N_OUT-1, 0 to N_IN) of signed(15 downto 0);
+  type pixel_array is array (0 to N_IN-1) of unsigned(7 downto 0);
+  type sum_array is array (0 to N_OUT-1) of signed(63 downto 0);
+  type output_array is array (0 to N_OUT-1) of signed(15 downto 0);
+  signal state : state_type := IDLE;
+  signal weights : weight_array;
+  signal pixels : pixel_array;
+  -- Start both arrays at zero before the first clock and signal updates.
+  -- This keeps the activation comparisons from reading unknown values.
+  signal sums, scaled : sum_array := (others => (others => '0'));
+  signal activated, outputs : output_array;
+  signal neuron : integer range 0 to N_OUT-1 := 0;
+  signal input_index : integer range 0 to N_IN := 0;
+  signal pixel_index : integer range 0 to N_IN-1 := 0;
+  signal weights_ready : boolean := false;
+  signal add_product : boolean := false;
+  signal product, product_reg : signed(24 downto 0);
+  signal accumulator, next_sum : signed(63 downto 0);
 begin
+  -- Reuse one multiplier and one accumulator for all neurons.
+  product <= weights(neuron, pixel_index) * signed('0' & pixels(pixel_index));
+  next_sum <= accumulator + resize(product_reg, 64);
 
-process(State, start, mode, in_valid, last_w, last_px, last_out)
-begin 
-  clr_cnt <= '0'; inc_cnt <= '0'; ld_w <='0'; ld_px <='0';
-  ld_bias <= '0'; do_mul <= '0'; do_add<='0'; act<= '0'; send <='0';
+  -- Convert the sum to Q1.15, apply ReLU, and limit the positive result.
+  activation : for j in 0 to N_OUT-1 generate
+    scaled(j) <= shift_right(sums(j), 5);
+    activated(j) <= to_signed(0, 16) when scaled(j) <= 0 else
+                    to_signed(32767, 16) when scaled(j) > 32767 else
+                    resize(scaled(j), 16);
+  end generate;
+
+  process(clk)
+  begin
+    if rising_edge(clk) then
+      if rst = '1' then
+        state <= IDLE;
+        neuron <= 0;
+        input_index <= 0;
+        pixel_index <= 0;
+        weights_ready <= false;
+        add_product <= false;
+        product_reg <= (others => '0');
+        accumulator <= (others => '0');
+        sums <= (others => (others => '0'));
+        outputs <= (others => (others => '0'));
+        out_valid <= '0';
+        out_idx <= (others => '0');
+        dout <= (others => '0');
+        done <= '0';
+      else
+        out_valid <= '0';
+        case state is
+          when IDLE =>
+            -- Start either file-data loading or inference with stored weights.
+            if start = '1' then
+              done <= '0';
+              neuron <= 0;
+              input_index <= 0;
+              pixel_index <= 0;
+              add_product <= false;
+              if mode = '0' then
+                weights_ready <= false;
+                state <= LOAD_W;
+              elsif mode = '1' then
+                assert weights_ready
+                  report "Load all weights and biases before starting inference"
+                  severity failure;
+                if weights_ready then
+                  state <= READ_IMG;
+                end if;
+              end if;
+            end if;
+
+          when LOAD_W =>
+            -- The testbench sends each neuron's weights followed by its bias.
+            if in_valid = '1' then
+              weights(neuron, input_index) <= signed(din);
+              if input_index = N_IN then
+                input_index <= 0;
+                if neuron = N_OUT-1 then
+                  weights_ready <= true;
+                  done <= '1';
+                  state <= IDLE;
+                else
+                  neuron <= neuron + 1;
+                end if;
+              else
+                input_index <= input_index + 1;
+              end if;
+            end if;
+
+          when READ_IMG =>
+            -- Store unsigned pixels, then start the first sum with bias times 256.
+            if in_valid = '1' then
+              pixels(input_index) <= unsigned(din(7 downto 0));
+              if input_index = N_IN-1 then
+                accumulator <= shift_left(resize(weights(0, N_IN), 64), 8);
+                state <= COMPUTE;
+              else
+                input_index <= input_index + 1;
+              end if;
+            end if;
+
+          when COMPUTE =>
+            -- Multiply on one clock and add on the next; no training occurs.
+            if not add_product then
+              product_reg <= product;
+              add_product <= true;
+            else
+              add_product <= false;
+              if pixel_index = N_IN-1 then
+                sums(neuron) <= next_sum;
+                pixel_index <= 0;
+                if neuron = N_OUT-1 then
+                  state <= ACTIVATE;
+                else
+                  neuron <= neuron + 1;
+                  accumulator <= shift_left(resize(weights(neuron + 1, N_IN), 64), 8);
+                end if;
+              else
+                accumulator <= next_sum;
+                pixel_index <= pixel_index + 1;
+              end if;
+            end if;
+
+          when ACTIVATE =>
+            -- Give activation its own clock before sending any results.
+            outputs <= activated;
+            neuron <= 0;
+            state <= SEND_OUT;
+
+          when SEND_OUT =>
+            -- Send one registered result per clock, with done on the last one.
+            out_valid <= '1';
+            out_idx <= std_logic_vector(to_unsigned(neuron, 4));
+            dout <= std_logic_vector(outputs(neuron));
+            if neuron = N_OUT-1 then
+              done <= '1';
+              state <= IDLE;
+            else
+              neuron <= neuron + 1;
+            end if;
+        end case;
+      end if;
+    end if;
+  end process;
+end architecture dataflow;
