@@ -9,6 +9,7 @@ architecture dataflow of ann_layer is
   type pixel_array is array (0 to N_IN-1) of unsigned(7 downto 0);
   type sum_array is array (0 to N_OUT-1) of signed(63 downto 0);
   type output_array is array (0 to N_OUT-1) of signed(15 downto 0);
+  type product_array is array (0 to N_OUT-1) of signed(24 downto 0);
   
   --Creates signals from the types above
   signal state : state_type := IDLE;
@@ -25,22 +26,14 @@ architecture dataflow of ann_layer is
   signal weights_ready : boolean := false;
   -- False: multiply. true: add the saved product.
   signal add_product : boolean := false;
-  -- One pair of inputs for the shared multiplier
-  signal selected_weight : signed(15 downto 0);
-  signal selected_pixel : signed(8 downto 0);
-  signal product, product_reg : signed(24 downto 0);
-  signal accumulator, next_sum : signed(63 downto 0);		 
+  -- Each neuron should have 1 product so that all of them can work on the same pixel together
+  signal products, product_regs : product_array;	 
   
 begin
-  -- Pick one weight and pixel at a time
-  selected_weight <= weights(neuron, pixel_index);
-  selected_pixel <= signed('0' & pixels(pixel_index)); -- Keep pixels positive
-
-  -- The multiplier shared by every neuron
-  product <= selected_weight * selected_pixel;
-
-  -- Add the saved product to the running total. resize extends the product.
-  next_sum <= accumulator + resize(product_reg, 64);
+-- One multipler per neuron, where every neuron uses the same pixel at once
+  multiply : for j in 0 to N_OUT-1 generate
+    products(j) <= weights(j, pixel_index) * signed('0' & pixels(pixel_index)); -- Should be keeping the pixels positive
+end generate;
 
   -- One activation block per neuron
   -- Shift, then keep results between 0 and 32767
@@ -62,8 +55,7 @@ begin
         pixel_index <= 0;
         weights_ready <= false;
         add_product <= false;
-        product_reg <= (others => '0');
-        accumulator <= (others => '0');
+        product_regs <= (others => (others => '0'));
         sums <= (others => (others => '0'));
         outputs <= (others => (others => '0'));
         out_valid <= '0';
@@ -122,8 +114,9 @@ begin
             if in_valid = '1' then
               pixels(input_index) <= unsigned(din(7 downto 0));
               if input_index = N_IN-1 then
-                -- First neuron's bias times 256, using a shift
-                accumulator <= shift_left(resize(weights(0, N_IN), 64), 8);
+                for j in 0 to N_OUT-1 loop
+                  sums(j) <= shift_left(resize(weights(j, N_IN), 64), 8);
+                end loop;
                 state <= COMPUTE;
               else
                 input_index <= input_index + 1;
@@ -133,27 +126,22 @@ begin
           when COMPUTE =>
             -- Two clocks per pixel. Multiplies, then adds.
             if not add_product then
-              -- Save this pair's product
-              product_reg <= product;
+              -- Save every neuron's product
+              product_regs <= products;
               add_product <= true;
             else
               add_product <= false;
+              -- Add each product to its neuron's sum
+              for j in 0 to N_OUT-1 loop
+                sums(j) <= sums(j) +resize(product_regs(j), 64);
+              end loop;
               if pixel_index = N_IN-1 then
-                -- Last pixel and save the full neuron sum
-                sums(neuron) <= next_sum;
                 pixel_index <= 0;
-                if neuron = N_OUT-1 then
-                  state <= ACTIVATE;
-                else
-                  neuron <= neuron + 1;
-                  accumulator <= shift_left(resize(weights(neuron + 1, N_IN), 64), 8);
-                end if;
+                state <= ACTIVATE;
               else
-                -- Add this product, then select the next pixel
-                accumulator <= next_sum;
                 pixel_index <= pixel_index + 1;
-              end if;
             end if;
+          end if;
 
           when ACTIVATE =>
             -- Save all activation results on their own clock cycle
